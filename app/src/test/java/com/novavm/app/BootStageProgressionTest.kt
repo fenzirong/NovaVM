@@ -34,6 +34,29 @@ class BootStageProgressionTest {
     }
 
     @Test
+    fun `only the stage five variants are terminal`() {
+        // Stage 5 的两个变体才算终态，Stage 1..4 不算：VmDisplayPipeline 的
+        // bootCompleted latch 与 VmDisplayActivity 的桌面交接都依赖这个判定。
+        assertEquals(
+            listOf(
+                BootStage.STAGE_1_HOST_PROBE to false,
+                BootStage.STAGE_2_STORAGE_SHARE to false,
+                BootStage.STAGE_3_HYPERVISOR to false,
+                BootStage.STAGE_4_DISPLAY_BRIDGE to false,
+                BootStage.STAGE_5_READY to true
+            ),
+            BootStage.entries
+                .filter { it != BootStage.STAGE_5_RFB_LIVE }
+                .map { it to it.isTerminal }
+        )
+        assertTrue(BootStage.STAGE_5_RFB_LIVE.isTerminal)
+        assertEquals(1.0f, BootStage.STAGE_5_READY.defaultProgress, 0.0001f)
+        assertEquals(1.0f, BootStage.STAGE_5_RFB_LIVE.defaultProgress, 0.0001f)
+        // Stage 1 的默认进度就是控制台起步值，不能是 100%。
+        assertTrue(BootStage.STAGE_1_HOST_PROBE.defaultProgress < 0.2f)
+    }
+
+    @Test
     fun `setBootStage advances label and progress across all five stages`() {
         val console = renderer()
         val expected = listOf(

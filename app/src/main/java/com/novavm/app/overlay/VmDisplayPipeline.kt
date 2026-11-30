@@ -98,6 +98,25 @@ class VmDisplayPipeline(
     @Volatile var rfbServerLabel: String = ""
         private set
 
+    /**
+     * Boot stage currently reached by the sequence. Mirrors the stage rendered
+     * by [console] but is readable without taking the console lock.
+     *
+     * Reset to [BootStage.STAGE_1_HOST_PROBE] by [start], advanced by every
+     * applied [BootStageRunner] step and jumped to [BootStage.STAGE_5_RFB_LIVE]
+     * when [tryConnect] attaches a live guest.
+     */
+    @Volatile var currentStage: BootStage = BootStage.STAGE_1_HOST_PROBE
+        private set
+
+    /**
+     * Latches `true` as soon as [currentStage] reaches a terminal stage
+     * (`STAGE 5 / SYSTEM READY` or `STAGE 5 / RFB LIVE`); cleared again by
+     * [start] and [stop].
+     */
+    @Volatile var bootCompleted: Boolean = false
+        private set
+
     @Volatile private var running = false
     @Volatile private var rfbDirty = false
     @Volatile private var rfb: RfbDisplayClient? = null
@@ -109,6 +128,10 @@ class VmDisplayPipeline(
     fun start() {
         if (running) return
         running = true
+        // Fresh run: the pipeline always restarts from Stage 1 with the boot
+        // completion latch open, even when a previous run reached RFB LIVE.
+        currentStage = BootStage.STAGE_1_HOST_PROBE
+        bootCompleted = false
         synchronized(console) {
             console.setFooterHint("Tap to interact  |  VNC $HOST:$vncPort")
             console.setBootStage(BootStage.STAGE_1_HOST_PROBE, "host probe in progress")
@@ -388,6 +411,7 @@ class VmDisplayPipeline(
                 synchronized(console) {
                     if (console.currentBootStage != BootStage.STAGE_5_RFB_LIVE) {
                         step.applyTo(console)
+                        publishStage(step.stage)
                     }
                 }
                 onLog(
@@ -418,6 +442,19 @@ class VmDisplayPipeline(
         } catch (interrupted: InterruptedException) {
             Thread.currentThread().interrupt()
         }
+    }
+
+    /**
+     * Publishes [stage] to [currentStage] and latches [bootCompleted] once the
+     * stage is terminal (`STAGE 5 / SYSTEM READY` or `STAGE 5 / RFB LIVE`).
+     *
+     * The latch is monotonic within one run: an earlier stage published later
+     * (for example a resize reattach) never clears it. [start]/[stop] are the
+     * only writers that reset it.
+     */
+    private fun publishStage(stage: BootStage) {
+        currentStage = stage
+        if (stage.isTerminal) bootCompleted = true
     }
 
     private fun rfbLoop() {
@@ -516,6 +553,9 @@ class VmDisplayPipeline(
                 console.setBootStage(BootStage.STAGE_5_RFB_LIVE, "Connected to $label")
                 console.setStatus("RFB LIVE", "Connected to $label")
                 console.appendLine("[ OK ] RFB attached at $HOST:$vncPort")
+                // A connected guest is the strongest terminal state: publish it
+                // so currentStage/bootCompleted match the console immediately.
+                publishStage(BootStage.STAGE_5_RFB_LIVE)
             }
             onLog("attached to guest framebuffer at $HOST:$vncPort (${probe.width}x${probe.height})")
             rfbDirty = true
@@ -569,6 +609,8 @@ class VmDisplayPipeline(
         runCatching { workers.boot?.join(BOOT_JOIN_MS) }
         runCatching { workers.render?.join(RENDER_JOIN_MS) }
         runCatching { workers.rfb?.join(RFB_JOIN_MS) }
+        // Cleared after the joins so a step still in flight cannot re-latch it.
+        bootCompleted = false
     }
 
     /**
