@@ -507,7 +507,13 @@ data class RomCatalogItem(
     val sourceUrl: String,
     val license: String,
     val approxSizeMb: Long,
-    val requiresKvm: Boolean = false
+    val requiresKvm: Boolean = false,
+    /** 备用直链：主 [downloadUrl] 返回 HTML 页面或超时时自动回退到这里。 */
+    val mirrorUrl: String = "",
+    /** 期望落盘的文件名（含扩展名）；为空时由下载器从 URL 末段推断。 */
+    val fileName: String = "",
+    /** 前台展示标签，例如“推荐”“清华镜像”“ARM64”。 */
+    val tags: List<String> = emptyList()
 )
 
 @Serializable

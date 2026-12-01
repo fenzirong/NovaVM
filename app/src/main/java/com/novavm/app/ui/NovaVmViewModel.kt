@@ -9,7 +9,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.novavm.app.NovaVmApp
 import com.novavm.app.data.BackgroundKeepAliveConfig
+import com.novavm.app.data.DevicePresets
 import com.novavm.app.data.DeviceSpoofConfig
+import com.novavm.app.data.DeviceSpoofGenerator
 import com.novavm.app.data.DownloadStatus
 import com.novavm.app.data.GeoPoint
 import com.novavm.app.data.GmsConfig
@@ -36,6 +38,8 @@ import com.novavm.app.engine.HostCapabilities
 import com.novavm.app.engine.NativeEngine
 import com.novavm.app.engine.QmpConsoleEntry
 import com.novavm.app.engine.QmpTerminalController
+import com.novavm.app.engine.RuntimeCatalog
+import com.novavm.app.engine.RuntimePackageItem
 import com.novavm.app.engine.RuntimeSetupManager
 import com.novavm.app.engine.RuntimeStatus
 import com.novavm.app.engine.VmRuntimeState
@@ -1003,6 +1007,43 @@ class NovaVmViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /**
+     * 一键建机：用本地镜像的绝对路径与架构创建一台已绑定 ROM 的虚拟机。
+     *
+     * 只写 `romPath` + `architecture` 两个字段，其余硬件/指纹走默认值，
+     * 用户之后仍可以在详情页里继续调参。
+     */
+    fun createVmFromRom(rom: ImportedRom) {
+        _state.update { it.copy(loading = true) }
+        io {
+            try {
+                val profileId = onDisk {
+                    val created = app.vmInstanceManager.createProfile(
+                        name = "${rom.displayName} 虚拟机",
+                        architecture = rom.architecture,
+                        backendType = VmBackendType.AUTO,
+                        hardware = VmHardwareConfig(
+                            cpuCores = app.hostCapabilities.cpuCores.coerceIn(1, 8).coerceAtLeast(2),
+                            ramMb = app.hostCapabilities.recommendedRamMb.coerceIn(1024, 8192)
+                        ),
+                        deviceSpoof = DeviceSpoofGenerator.forPreset(DevicePresets.pixel8Pro),
+                        rootXposed = RootXposedConfig(rootEnabled = true)
+                    )
+                    ensureDisk(created)
+                    app.vmRepository.update(created.copy(romPath = rom.absolutePath))
+                    app.setActiveVm(created.id)
+                    created.id
+                }
+                app.vmInstanceManager.refresh()
+                refresh()
+                selectVm(profileId)
+                toast("已基于 ${rom.displayName} 创建虚拟机")
+            } finally {
+                _state.update { it.copy(loading = false) }
+            }
+        }
+    }
+
     // --------------------------------------------------------- 运行时环境
 
     /** 重新扫描 `runtime/bin` 与 `runtime/firmware`，刷新四个组件状态。 */
@@ -1069,6 +1110,105 @@ class NovaVmViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 inspectRuntime()
                 toast("已导入 ${target.name}")
+            } finally {
+                _state.update { it.copy(loading = false) }
+            }
+        }
+    }
+
+    /**
+     * 在线下载一条运行时目录项（QEMU 模拟器 / UEFI 固件 / 运行时包）。
+     *
+     * 下载复用 [com.novavm.app.data.RomDownloader] 的同一条管线（`.part` 续传、重定向跟随、
+     * HTML 页面拦截与镜像回退），落盘在 `runtime/downloads/`；完成后自动安装：
+     * 压缩包走 [RuntimeSetupManager.importRuntimeArchive]，单文件走
+     * [RuntimeSetupManager.importBinary]，随后刷新四个状态 pill。
+     */
+    fun downloadRuntimePackage(item: RuntimePackageItem) {
+        app.romDownloader.startRuntimeDownload(
+            item = item,
+            runtimeDir = app.runtimeSetupManager.runtimeDir
+        ) { file ->
+            // 回调发生在下载器的 IO 协程里，这里切回 ViewModel 作用域再改 UI 状态。
+            viewModelScope.launch { installDownloadedRuntime(item, file) }
+        }
+    }
+
+    /** 把已下载的运行时文件交给安装器，并按安装结果提示用户。 */
+    private suspend fun installDownloadedRuntime(item: RuntimePackageItem, file: File) {
+        runCatching {
+            val created = onDisk {
+                file.inputStream().use { input ->
+                    if (item.isArchive) {
+                        app.runtimeSetupManager.importRuntimeArchive(input)
+                    } else {
+                        listOf(app.runtimeSetupManager.importBinary(input, item.targetFileName))
+                    }
+                }
+            }
+            inspectRuntime()
+            if (created.isEmpty()) {
+                toast("运行时分发包内没有可识别的组件", isError = true)
+            } else {
+                toast("已安装运行时：${item.name}")
+            }
+        }.onFailure { error ->
+            toast(
+                text = error.message ?: error.javaClass.simpleName,
+                isError = true
+            )
+        }
+    }
+
+    /**
+     * 自动扫描本机常见目录，把现成的 QEMU 二进制 / UEFI 固件直接导入运行时目录。
+     *
+     * 扫描范围：共享下载目录 `/sdcard/Download`、应用外部文件目录、
+     * Termux 的 `/data/data/com.termux/files/usr/bin`。目录缺失或无权限时静默跳过，
+     * 一个都没找到就提示用户可以改为在线下载。
+     */
+    fun scanAndImportLocalRuntime() {
+        _state.update { it.copy(loading = true) }
+        io {
+            try {
+                val searchDirs = listOfNotNull(
+                    File("/sdcard/Download"),
+                    app.getExternalFilesDir(null),
+                    File("/data/data/com.termux/files/usr/bin")
+                )
+                val found = onDisk { RuntimeCatalog.scanDirectoriesForRuntime(searchDirs) }
+                if (found.isEmpty()) {
+                    toast(
+                        text = "未在常见目录检测到 QEMU 二进制，可在线下载或手动导入",
+                        isError = true
+                    )
+                    return@io
+                }
+
+                var imported = 0
+                val failures = mutableListOf<String>()
+                onDisk {
+                    found.forEach { candidate ->
+                        runCatching {
+                            candidate.file.inputStream().use { input ->
+                                app.runtimeSetupManager.importBinary(input, candidate.targetName)
+                            }
+                        }.onSuccess {
+                            imported++
+                        }.onFailure { error ->
+                            failures += "${candidate.targetName}（${error.message ?: "导入失败"}）"
+                        }
+                    }
+                }
+                inspectRuntime()
+                toast(
+                    text = if (imported == 0) {
+                        "检测到 ${found.size} 个文件但均未导入：${failures.joinToString("；")}"
+                    } else {
+                        "已扫描到 ${found.size} 个运行时组件，成功导入 $imported 个"
+                    },
+                    isError = imported == 0
+                )
             } finally {
                 _state.update { it.copy(loading = false) }
             }

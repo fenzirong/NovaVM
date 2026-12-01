@@ -4,6 +4,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,11 +24,18 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderZip
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -38,6 +46,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -51,6 +60,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -62,6 +73,8 @@ import com.novavm.app.data.RomDownloadState
 import com.novavm.app.data.RomDownloader
 import com.novavm.app.data.VmArchitecture
 import com.novavm.app.engine.DiskImageInfo
+import com.novavm.app.engine.RuntimeCatalog
+import com.novavm.app.engine.RuntimePackageItem
 import com.novavm.app.engine.RuntimeSetupManager
 import com.novavm.app.engine.RuntimeStatus
 import com.novavm.app.engine.VmTelemetryMonitor
@@ -71,6 +84,12 @@ import com.novavm.app.ui.components.NovaTag
 import com.novavm.app.ui.components.SectionTitle
 import com.novavm.app.ui.components.formatBytes
 import com.novavm.app.ui.theme.NovaPalette
+
+/** 分类筛选芯片的固定顺序（第一项表示「不限」）。 */
+private val CATEGORY_FILTERS = listOf("全部", "安卓", "轻量 Linux", "开发与安全")
+
+/** 架构筛选芯片（第一项表示「不限」）。 */
+private val ARCHITECTURE_FILTERS = listOf("全部架构", "ARM64", "x86_64")
 
 @Composable
 fun RomManagerScreen(
@@ -85,8 +104,15 @@ fun RomManagerScreen(
     var pendingBinaryName by remember { mutableStateOf<String?>(null) }
     var showBinaryDialog by remember { mutableStateOf(false) }
 
+    // 镜像市场筛选状态：搜索词 + 分类 + 架构。
+    var searchQuery by remember { mutableStateOf("") }
+    var categoryFilter by remember { mutableStateOf(CATEGORY_FILTERS.first()) }
+    var archFilter by remember { mutableStateOf(ARCHITECTURE_FILTERS.first()) }
+    var showTermuxGuide by remember { mutableStateOf(false) }
+
     val runtimeStatus by vm.runtimeStatus.collectAsState()
     val downloads by vm.romDownloads.collectAsState()
+    val clipboard = LocalClipboardManager.current
 
     LaunchedEffect(Unit) { vm.refreshRuntimeStatus() }
 
@@ -115,6 +141,10 @@ fun RomManagerScreen(
         if (uri != null && target != null) vm.importQemuBinary(uri, target)
     }
 
+    val visibleCatalog = filterCatalog(state.romCatalog, searchQuery, categoryFilter, archFilter)
+    val runtimeInstalled = downloads.values.count { it.status == DownloadStatus.COMPLETED }
+    val anyRuntimeDownloading = downloads.values.any { it.status == DownloadStatus.DOWNLOADING }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -131,7 +161,7 @@ fun RomManagerScreen(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "// .qcow2 / .img / .iso 本地镜像与开源系统目录",
+                    text = "// .qcow2 / .img / .iso 本地镜像 · QEMU 运行时 · 开源镜像市场",
                     color = NovaPalette.TextMuted,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace
@@ -139,9 +169,27 @@ fun RomManagerScreen(
             }
         }
 
+        // ------------------------------------------------ QEMU 运行时与固件
+        item {
+            SectionTitle(
+                title = "QEMU 运行时与固件",
+                subtitle = "四个组件全部就位后，新建的虚拟机才能真的启动"
+            )
+        }
+
         item {
             RuntimeEnvironmentCard(
                 status = runtimeStatus,
+                downloads = downloads,
+                busy = state.loading,
+                termuxGuideVisible = showTermuxGuide,
+                onToggleTermuxGuide = { showTermuxGuide = !showTermuxGuide },
+                onCopyTermuxGuide = {
+                    clipboard.setText(AnnotatedString(RuntimeCatalog.termuxInstallGuide))
+                },
+                onScanLocal = { vm.scanAndImportLocalRuntime() },
+                onDownload = { vm.downloadRuntimePackage(it) },
+                onCancelDownload = { vm.cancelRomDownload(it.id) },
                 onImportZip = {
                     runtimeZipPicker.launch(arrayOf("application/zip", "application/octet-stream"))
                 },
@@ -165,6 +213,7 @@ fun RomManagerScreen(
             }
         }
 
+        // ------------------------------------------------------ 已导入本地 ROM
         item {
             SectionTitle(
                 title = "本地镜像",
@@ -183,7 +232,7 @@ fun RomManagerScreen(
                         Text("尚未导入镜像", color = NovaPalette.TextPrimary, fontSize = 14.sp)
                         Text(
                             "支持 Android-x86、BlissOS、GSI 与 Linux 云镜像；也可以创建空磁盘虚拟机，" +
-                                "或直接从下方开源目录下载。",
+                                "或直接从下方镜像市场下载。下载完成后可一键建机。",
                             color = NovaPalette.TextMuted,
                             fontSize = 12.sp,
                             modifier = Modifier.padding(top = 4.dp)
@@ -196,25 +245,68 @@ fun RomManagerScreen(
                 RomRow(
                     rom = rom,
                     probe = state.probeOf(rom.id),
+                    onCreateVm = { vm.createVmFromRom(rom) },
                     onDelete = { deleteTarget = rom }
                 )
             }
         }
 
+        // ---------------------------------------------------- 开源镜像市场
         item {
             SectionTitle(
-                title = "开源镜像目录",
-                subtitle = "官方发布渠道 · 自由分发 · 支持断点续传"
+                title = "开源镜像市场",
+                subtitle = "${state.romCatalog.size} 款直链镜像 · 官方发布渠道 · 支持断点续传"
             )
         }
 
-        items(state.romCatalog, key = { it.id }) { item ->
-            CatalogCard(
-                item = item,
-                download = downloads[item.id],
-                onStartDownload = { vm.startRomDownload(item) },
-                onCancelDownload = { vm.cancelRomDownload(item.id) }
+        item {
+            CatalogFilterBar(
+                query = searchQuery,
+                onQueryChange = { searchQuery = it },
+                category = categoryFilter,
+                onCategoryChange = { categoryFilter = it },
+                architecture = archFilter,
+                onArchitectureChange = { archFilter = it }
             )
+        }
+
+        item {
+            Text(
+                text = "共 ${visibleCatalog.size} 款镜像 · 已下载运行时 $runtimeInstalled 个" +
+                    if (anyRuntimeDownloading) " · 运行时下载进行中" else "",
+                color = NovaPalette.TextMuted,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+
+        if (visibleCatalog.isEmpty()) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = NovaPalette.Surface),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(Modifier.padding(18.dp)) {
+                        Text("没有匹配的镜像", color = NovaPalette.TextPrimary, fontSize = 14.sp)
+                        Text(
+                            "试试清空搜索词，或把分类 / 架构筛选切回「全部」。",
+                            color = NovaPalette.TextMuted,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                }
+            }
+        } else {
+            items(visibleCatalog, key = { it.id }) { item ->
+                CatalogCard(
+                    item = item,
+                    download = downloads[item.id],
+                    onStartDownload = { vm.startRomDownload(item) },
+                    onCancelDownload = { vm.cancelRomDownload(item.id) }
+                )
+            }
         }
     }
 
@@ -304,6 +396,14 @@ fun RomManagerScreen(
 @Composable
 private fun RuntimeEnvironmentCard(
     status: RuntimeStatus,
+    downloads: Map<String, RomDownloadState>,
+    busy: Boolean,
+    termuxGuideVisible: Boolean,
+    onToggleTermuxGuide: () -> Unit,
+    onCopyTermuxGuide: () -> Unit,
+    onScanLocal: () -> Unit,
+    onDownload: (RuntimePackageItem) -> Unit,
+    onCancelDownload: (RuntimePackageItem) -> Unit,
     onImportZip: () -> Unit,
     onImportBinary: () -> Unit
 ) {
@@ -359,6 +459,85 @@ private fun RuntimeEnvironmentCard(
                 fontFamily = FontFamily.Monospace
             )
 
+            // ------------------------------------------------ 在线下载列表
+            Text(
+                text = "在线下载运行时 / UEFI 固件",
+                color = NovaPalette.TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+            Text(
+                text = "直连官方发布源，下载完成后自动安装并补齐可执行权限。",
+                color = NovaPalette.TextMuted,
+                fontSize = 10.sp
+            )
+
+            RuntimeCatalog.items.forEach { item ->
+                RuntimePackageRow(
+                    item = item,
+                    download = downloads[item.id],
+                    onDownload = { onDownload(item) },
+                    onCancel = { onCancelDownload(item) }
+                )
+            }
+
+            // ------------------------------------------------ 扫描 / Termux 指引
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = onScanLocal,
+                    enabled = !busy,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        Icons.Default.Refresh,
+                        contentDescription = null,
+                        tint = NovaPalette.Emerald,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (busy) "扫描中…" else "自动扫描本机 QEMU",
+                        color = NovaPalette.Emerald,
+                        fontSize = 11.sp
+                    )
+                }
+                OutlinedButton(
+                    onClick = onToggleTermuxGuide,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        Icons.Default.Terminal,
+                        contentDescription = null,
+                        tint = NovaPalette.Violet,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (termuxGuideVisible) "收起 Termux 指引" else "Termux 获取命令",
+                        color = NovaPalette.Violet,
+                        fontSize = 11.sp
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        imageVector = if (termuxGuideVisible) {
+                            Icons.Default.KeyboardArrowUp
+                        } else {
+                            Icons.Default.KeyboardArrowDown
+                        },
+                        contentDescription = null,
+                        tint = NovaPalette.Violet,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+
+            if (termuxGuideVisible) {
+                TermuxGuideCard(onCopy = onCopyTermuxGuide)
+            }
+
             Button(
                 onClick = onImportZip,
                 colors = ButtonDefaults.buttonColors(
@@ -398,6 +577,100 @@ private fun RuntimeEnvironmentCard(
     }
 }
 
+/** 运行时目录里的一条可下载项：说明 + 进度条 + 下载 / 取消。 */
+@Composable
+private fun RuntimePackageRow(
+    item: RuntimePackageItem,
+    download: RomDownloadState?,
+    onDownload: () -> Unit,
+    onCancel: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(NovaPalette.SurfaceMuted.copy(alpha = 0.35f))
+            .border(1.dp, NovaPalette.Border.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+            .padding(12.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = item.name,
+                color = NovaPalette.TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f)
+            )
+            NovaTag(item.approxSizeLabel, NovaPalette.TextMuted)
+        }
+        Text(
+            text = "${RuntimeCatalog.kindLabel(item.kind)} · ${item.version}",
+            color = NovaPalette.TextMuted,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier.padding(top = 3.dp)
+        )
+        Text(
+            text = item.description,
+            color = NovaPalette.TextSecondary,
+            fontSize = 11.sp,
+            maxLines = 3,
+            modifier = Modifier.padding(top = 5.dp)
+        )
+        DownloadControl(
+            download = download,
+            startLabel = "下载",
+            onStartDownload = onDownload,
+            onCancelDownload = onCancel
+        )
+    }
+}
+
+/** 「Termux 获取命令」可折叠指引，附一键复制按钮。 */
+@Composable
+private fun TermuxGuideCard(onCopy: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(NovaPalette.SurfaceElevated)
+            .border(1.dp, NovaPalette.Violet.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+            .padding(12.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "Termux 获取 QEMU 二进制",
+                color = NovaPalette.TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = onCopy) {
+                Icon(
+                    Icons.Default.ContentCopy,
+                    contentDescription = null,
+                    tint = NovaPalette.Violet,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text("复制", color = NovaPalette.Violet, fontSize = 11.sp)
+            }
+        }
+        Text(
+            text = RuntimeCatalog.termuxInstallGuide,
+            color = NovaPalette.TextSecondary,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace
+        )
+        Text(
+            text = "复制后粘到 Termux 执行，回到本页点「自动扫描本机 QEMU」即可完成导入。",
+            color = NovaPalette.TextMuted,
+            fontSize = 9.sp,
+            modifier = Modifier.padding(top = 6.dp)
+        )
+    }
+}
+
 @Composable
 private fun RuntimePill(name: String, path: String?) {
     val ready = !path.isNullOrBlank()
@@ -428,7 +701,12 @@ private fun RuntimePill(name: String, path: String?) {
 // ------------------------------------------------------------------- 本地镜像
 
 @Composable
-private fun RomRow(rom: ImportedRom, probe: DiskImageInfo?, onDelete: () -> Unit) {
+private fun RomRow(
+    rom: ImportedRom,
+    probe: DiskImageInfo?,
+    onCreateVm: () -> Unit,
+    onDelete: () -> Unit
+) {
     Card(
         colors = CardDefaults.cardColors(containerColor = NovaPalette.Surface),
         shape = RoundedCornerShape(14.dp),
@@ -436,75 +714,194 @@ private fun RomRow(rom: ImportedRom, probe: DiskImageInfo?, onDelete: () -> Unit
             .fillMaxWidth()
             .border(1.dp, NovaPalette.Border.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
     ) {
-        Row(
-            modifier = Modifier.padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                Modifier
-                    .size(42.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(NovaPalette.CyanSoft),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.FolderZip,
-                    contentDescription = null,
-                    tint = NovaPalette.Cyan,
-                    modifier = Modifier.size(22.dp)
-                )
-            }
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = rom.displayName,
-                    color = NovaPalette.TextPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1
-                )
-                Spacer(Modifier.height(4.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+        Column(Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier
+                        .size(42.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(NovaPalette.CyanSoft),
+                    contentAlignment = Alignment.Center
                 ) {
-                    NovaTag(
-                        text = (probe?.format ?: rom.format).uppercase(),
-                        color = if (probe?.isQcow2 == true) NovaPalette.Cyan else NovaPalette.TextSecondary
-                    )
-                    NovaTag(rom.architecture.name, NovaPalette.Violet)
-                    Text(
-                        text = formatBytes(
-                            if ((probe?.actualSizeBytes ?: 0L) > 0) {
-                                probe!!.actualSizeBytes
-                            } else {
-                                rom.sizeBytes
-                            }
-                        ),
-                        color = NovaPalette.TextMuted,
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace
+                    Icon(
+                        imageVector = Icons.Default.FolderZip,
+                        contentDescription = null,
+                        tint = NovaPalette.Cyan,
+                        modifier = Modifier.size(22.dp)
                     )
                 }
-                if (probe != null && probe.isQcow2) {
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
                     Text(
-                        text = "qcow2 v${probe.version} · 虚拟容量 ${formatBytes(probe.virtualSizeBytes)}",
+                        text = rom.displayName,
+                        color = NovaPalette.TextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = rom.fileName,
                         color = NovaPalette.TextMuted,
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.padding(top = 3.dp)
+                        maxLines = 1,
+                        modifier = Modifier.padding(top = 2.dp)
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        NovaTag(
+                            text = (probe?.format ?: rom.format).uppercase(),
+                            color = if (probe?.isQcow2 == true) NovaPalette.Cyan else NovaPalette.TextSecondary
+                        )
+                        NovaTag(rom.architecture.name, NovaPalette.Violet)
+                        Text(
+                            text = formatBytes(
+                                if ((probe?.actualSizeBytes ?: 0L) > 0) {
+                                    probe!!.actualSizeBytes
+                                } else {
+                                    rom.sizeBytes
+                                }
+                            ),
+                            color = NovaPalette.TextMuted,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    if (probe != null && probe.isQcow2) {
+                        Text(
+                            text = "qcow2 v${probe.version} · 虚拟容量 ${formatBytes(probe.virtualSizeBytes)}",
+                            color = NovaPalette.TextMuted,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(top = 3.dp)
+                        )
+                    }
+                }
+                IconButton(onClick = onDelete) {
+                    Icon(
+                        imageVector = Icons.Default.Delete,
+                        contentDescription = "删除镜像",
+                        tint = NovaPalette.Coral,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
-            IconButton(onClick = onDelete) {
+
+            OutlinedButton(
+                onClick = onCreateVm,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+            ) {
                 Icon(
-                    imageVector = Icons.Default.Delete,
-                    contentDescription = "删除镜像",
-                    tint = NovaPalette.Coral,
-                    modifier = Modifier.size(18.dp)
+                    Icons.Default.PlayArrow,
+                    contentDescription = null,
+                    tint = NovaPalette.Emerald,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("一键建机", color = NovaPalette.Emerald, fontSize = 12.sp)
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------- 市场筛选栏
+
+@Composable
+private fun CatalogFilterBar(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    category: String,
+    onCategoryChange: (String) -> Unit,
+    architecture: String,
+    onArchitectureChange: (String) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = onQueryChange,
+            singleLine = true,
+            label = { Text("搜索镜像名称 / 描述 / 标签", fontSize = 11.sp) },
+            leadingIcon = {
+                Icon(
+                    Icons.Default.Search,
+                    contentDescription = null,
+                    tint = NovaPalette.TextMuted,
+                    modifier = Modifier.size(16.dp)
+                )
+            },
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            CATEGORY_FILTERS.forEach { option ->
+                NovaChip(
+                    label = option,
+                    selected = option == category,
+                    accent = NovaPalette.Cyan,
+                    onClick = { onCategoryChange(option) }
                 )
             }
         }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            ARCHITECTURE_FILTERS.forEach { option ->
+                NovaChip(
+                    label = option,
+                    selected = option == architecture,
+                    accent = NovaPalette.Violet,
+                    onClick = { onArchitectureChange(option) }
+                )
+            }
+        }
+    }
+}
+
+/** 通用筛选芯片：自定义外观，与 Nova 配色保持一致。 */
+@Composable
+private fun NovaChip(
+    label: String,
+    selected: Boolean,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    val color = if (selected) accent else NovaPalette.TextSecondary
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(
+                if (selected) {
+                    accent.copy(alpha = 0.18f)
+                } else {
+                    NovaPalette.SurfaceMuted.copy(alpha = 0.5f)
+                }
+            )
+            .border(1.dp, color.copy(alpha = if (selected) 0.6f else 0.25f), RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Text(
+            text = label,
+            color = color,
+            fontSize = 11.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+        )
     }
 }
 
@@ -542,19 +939,42 @@ private fun CatalogCard(
                 )
                 NovaTag(item.architecture.name, NovaPalette.Violet)
             }
+
             Text(
-                text = "${item.version} · ${item.category} · 约 ${item.approxSizeMb} MB",
+                text = "${item.version} · ${item.category}",
                 color = NovaPalette.TextMuted,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
                 modifier = Modifier.padding(top = 4.dp)
             )
+
+            if (item.tags.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    item.tags.forEach { tag -> NovaTag(tag, tagAccent(tag)) }
+                }
+            }
+
             Text(
                 text = item.description,
                 color = NovaPalette.TextSecondary,
                 fontSize = 12.sp,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+
+            Text(
+                text = "文件：${item.fileName.ifBlank { "（由链接推断）" }} · 约 ${item.approxSizeMb} MB",
+                color = NovaPalette.TextMuted,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
                 modifier = Modifier.padding(top = 6.dp)
             )
+
             Row(
                 modifier = Modifier.padding(top = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -564,10 +984,14 @@ private fun CatalogCard(
                 if (item.requiresKvm) {
                     NovaTag("需 KVM", NovaPalette.Amber)
                 }
+                if (item.mirrorUrl.isNotBlank()) {
+                    NovaTag("含备用镜像", NovaPalette.Emerald)
+                }
             }
 
             DownloadControl(
                 download = download,
+                startLabel = "下载",
                 onStartDownload = onStartDownload,
                 onCancelDownload = onCancelDownload
             )
@@ -575,10 +999,11 @@ private fun CatalogCard(
     }
 }
 
-/** 「下载」/「取消」按钮 + 实时进度条 + 速度与已下载/总字节。 */
+/** 「下载」/「取消」/「重试」按钮 + 实时进度条 + 速度与已下载 / 总字节。 */
 @Composable
 private fun DownloadControl(
     download: RomDownloadState?,
+    startLabel: String,
     onStartDownload: () -> Unit,
     onCancelDownload: () -> Unit
 ) {
@@ -594,7 +1019,8 @@ private fun DownloadControl(
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         when {
-            download == null || status == DownloadStatus.IDLE -> DownloadButton(onStartDownload)
+            download == null || status == DownloadStatus.IDLE ->
+                DownloadButton(label = startLabel, onClick = onStartDownload)
 
             status == DownloadStatus.DOWNLOADING || status == DownloadStatus.PAUSED -> {
                 Text(
@@ -631,14 +1057,16 @@ private fun DownloadControl(
 
             status == DownloadStatus.COMPLETED -> {
                 Text(
-                    text = "已下载：${download.fileName} · " +
+                    text = "已完成：${download.fileName} · " +
                         RomDownloader.formatBytes(download.downloadedBytes),
                     color = NovaPalette.Emerald,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace
                 )
                 Text(
-                    text = download.savedPath ?: "已自动登记到本地镜像库",
+                    text = download.errorMessage
+                        ?: download.savedPath
+                        ?: "已自动登记到本地镜像库",
                     color = NovaPalette.TextMuted,
                     fontSize = 9.sp,
                     fontFamily = FontFamily.Monospace,
@@ -652,14 +1080,14 @@ private fun DownloadControl(
                     color = NovaPalette.Coral,
                     fontSize = 11.sp
                 )
-                DownloadButton(onStartDownload)
+                DownloadButton(label = "重试", onClick = onStartDownload)
             }
         }
     }
 }
 
 @Composable
-private fun DownloadButton(onClick: () -> Unit) {
+private fun DownloadButton(label: String, onClick: () -> Unit) {
     Button(
         onClick = onClick,
         colors = ButtonDefaults.buttonColors(
@@ -671,6 +1099,54 @@ private fun DownloadButton(onClick: () -> Unit) {
     ) {
         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(15.dp))
         Spacer(Modifier.width(6.dp))
-        Text("下载", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+// ------------------------------------------------------------------- helpers
+
+/** 标签配色：推荐、镜像源、体积、GMS 各有固定色，方便一眼扫读。 */
+private fun tagAccent(tag: String): Color = when {
+    tag.contains("推荐") -> NovaPalette.Emerald
+    tag.contains("清华") || tag.contains("镜像") -> NovaPalette.Cyan
+    tag.contains("MB") -> NovaPalette.Amber
+    tag.contains("GMS") -> NovaPalette.Violet
+    tag.contains("ARM64") || tag.contains("Android") -> NovaPalette.Cyan
+    else -> NovaPalette.TextSecondary
+}
+
+/** 搜索词命中名称 / 描述 / 标签（大小写不敏感）。 */
+private fun matchesQuery(item: RomCatalogItem, query: String): Boolean {
+    val keyword = query.trim()
+    if (keyword.isEmpty()) return true
+    val haystack = buildString {
+        append(item.name)
+        append(' ')
+        append(item.version)
+        append(' ')
+        append(item.description)
+        append(' ')
+        append(item.tags.joinToString(" "))
+    }
+    return haystack.contains(keyword, ignoreCase = true)
+}
+
+/** 分类 + 架构 + 搜索词三重过滤。 */
+private fun filterCatalog(
+    catalog: List<RomCatalogItem>,
+    query: String,
+    category: String,
+    architecture: String
+): List<RomCatalogItem> {
+    val allCategories = CATEGORY_FILTERS.first()
+    val allArchitectures = ARCHITECTURE_FILTERS.first()
+    return catalog.filter { item ->
+        val categoryOk = category == allCategories || item.category == category
+        val archOk = when {
+            architecture == allArchitectures -> true
+            architecture == "ARM64" -> item.architecture == VmArchitecture.ARM64
+            else -> item.architecture == VmArchitecture.X86_64
+        }
+        categoryOk && archOk && matchesQuery(item, query)
     }
 }
