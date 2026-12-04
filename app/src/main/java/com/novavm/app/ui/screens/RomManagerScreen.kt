@@ -1,5 +1,7 @@
 package com.novavm.app.ui.screens
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -33,6 +35,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Terminal
@@ -61,6 +64,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -173,7 +177,7 @@ fun RomManagerScreen(
         item {
             SectionTitle(
                 title = "QEMU 运行时与固件",
-                subtitle = "四个组件全部就位后，新建的虚拟机才能真的启动"
+                subtitle = "UEFI 固件与两个 QEMU 组件全部就位后，新建的虚拟机才能真的启动"
             )
         }
 
@@ -231,7 +235,7 @@ fun RomManagerScreen(
                     Column(Modifier.padding(18.dp)) {
                         Text("尚未导入镜像", color = NovaPalette.TextPrimary, fontSize = 14.sp)
                         Text(
-                            "支持 Android-x86、BlissOS、GSI 与 Linux 云镜像；也可以创建空磁盘虚拟机，" +
+                            "支持 Android-x86、AOSP GSI 与 Linux 云镜像；也可以创建空磁盘虚拟机，" +
                                 "或直接从下方镜像市场下载。下载完成后可一键建机。",
                             color = NovaPalette.TextMuted,
                             fontSize = 12.sp,
@@ -621,7 +625,8 @@ private fun RuntimePackageRow(
             download = download,
             startLabel = "下载",
             onStartDownload = onDownload,
-            onCancelDownload = onCancel
+            onCancelDownload = onCancel,
+            browserUrl = item.downloadUrl
         )
     }
 }
@@ -987,25 +992,35 @@ private fun CatalogCard(
                 if (item.mirrorUrl.isNotBlank()) {
                     NovaTag("含备用镜像", NovaPalette.Emerald)
                 }
+                if (item.extraMirrors.isNotEmpty()) {
+                    NovaTag("${item.extraMirrors.size} 条备用直链", NovaPalette.Emerald)
+                }
             }
 
             DownloadControl(
                 download = download,
                 startLabel = "下载",
                 onStartDownload = onStartDownload,
-                onCancelDownload = onCancelDownload
+                onCancelDownload = onCancelDownload,
+                browserUrl = item.downloadUrl
             )
         }
     }
 }
 
-/** 「下载」/「取消」/「重试」按钮 + 实时进度条 + 速度与已下载 / 总字节。 */
+/**
+ * 「下载」/「取消」/「重试」按钮 + 实时进度条 + 速度与已下载 / 总字节。
+ *
+ * [browserUrl] 非空时，每一行按钮右侧都会多一个紧凑的「浏览器」入口：把直链交给
+ * 系统浏览器，绕开「App 内网络被墙 / 镜像对 UA 回 403」这类 App 内无解的情况。
+ */
 @Composable
 private fun DownloadControl(
     download: RomDownloadState?,
     startLabel: String,
     onStartDownload: () -> Unit,
-    onCancelDownload: () -> Unit
+    onCancelDownload: () -> Unit,
+    browserUrl: String? = null
 ) {
     val status = download?.status
     val totalLabel = if (download != null && download.totalBytes > 0L) {
@@ -1013,14 +1028,27 @@ private fun DownloadControl(
     } else {
         "未知"
     }
+    val browser = browserUrl?.trim().orEmpty()
 
     Column(
         modifier = Modifier.padding(top = 10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         when {
-            download == null || status == DownloadStatus.IDLE ->
-                DownloadButton(label = startLabel, onClick = onStartDownload)
+            download == null || status == DownloadStatus.IDLE -> {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    DownloadButton(
+                        label = startLabel,
+                        onClick = onStartDownload,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (browser.isNotEmpty()) BrowserButton(url = browser)
+                }
+            }
 
             status == DownloadStatus.DOWNLOADING || status == DownloadStatus.PAUSED -> {
                 Text(
@@ -1046,12 +1074,19 @@ private fun DownloadControl(
                     fontSize = 9.sp,
                     fontFamily = FontFamily.Monospace
                 )
-                OutlinedButton(
-                    onClick = onCancelDownload,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("取消", color = NovaPalette.Coral, fontSize = 12.sp)
+                    OutlinedButton(
+                        onClick = onCancelDownload,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("取消", color = NovaPalette.Coral, fontSize = 12.sp)
+                    }
+                    if (browser.isNotEmpty()) BrowserButton(url = browser)
                 }
             }
 
@@ -1074,20 +1109,66 @@ private fun DownloadControl(
                 )
             }
 
+            // 失败必须把 errorMessage 原样摊开：这是用户唯一能判断「是域名不通、
+            // 镜像 403、返回 HTML 还是装不上」的信息，藏在日志里等于没有。
+            status == DownloadStatus.FAILED -> {
+                Text(
+                    text = "下载失败",
+                    color = NovaPalette.Coral,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = download.errorMessage
+                        ?: "未知原因；可点「重试」，或点右侧「浏览器」直接打开直链。",
+                    color = NovaPalette.Coral,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 5
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    DownloadButton(
+                        label = "重试",
+                        onClick = onStartDownload,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (browser.isNotEmpty()) BrowserButton(url = browser)
+                }
+            }
+
             else -> {
                 Text(
-                    text = download.errorMessage ?: status?.label ?: "下载失败",
-                    color = NovaPalette.Coral,
+                    text = download.errorMessage ?: "已取消下载",
+                    color = NovaPalette.TextMuted,
                     fontSize = 11.sp
                 )
-                DownloadButton(label = "重试", onClick = onStartDownload)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    DownloadButton(
+                        label = "重试",
+                        onClick = onStartDownload,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (browser.isNotEmpty()) BrowserButton(url = browser)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun DownloadButton(label: String, onClick: () -> Unit) {
+private fun DownloadButton(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier.fillMaxWidth()
+) {
     Button(
         onClick = onClick,
         colors = ButtonDefaults.buttonColors(
@@ -1095,11 +1176,53 @@ private fun DownloadButton(label: String, onClick: () -> Unit) {
             contentColor = Color(0xFF04121C)
         ),
         shape = RoundedCornerShape(10.dp),
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier
     ) {
         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(15.dp))
         Spacer(Modifier.width(6.dp))
         Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/**
+ * 紧凑的「浏览器」按钮：一键把直链丢给系统浏览器。
+ *
+ * 存在的意义是兜底——镜像站按 UA / 地域 / 运营商挑请求时，App 内的
+ * `HttpURLConnection` 可能永远 403 或被劫持，而用户手机上的浏览器能下得动。
+ * 拉起失败（极简 ROM 里没有浏览器）就静默忽略，不打断下载流程。
+ */
+@Composable
+private fun BrowserButton(url: String, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    OutlinedButton(
+        onClick = {
+            val target = url.trim()
+            if (target.isNotEmpty()) {
+                runCatching {
+                    context.startActivity(
+                        Intent(Intent.ACTION_VIEW, Uri.parse(target))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }
+            }
+        },
+        shape = RoundedCornerShape(10.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+        modifier = modifier
+    ) {
+        Icon(
+            imageVector = Icons.Default.Public,
+            contentDescription = null,
+            tint = NovaPalette.Cyan,
+            modifier = Modifier.size(14.dp)
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = "浏览器",
+            color = NovaPalette.Cyan,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium
+        )
     }
 }
 

@@ -22,6 +22,12 @@
         </intent>
     </queries>
 
+    <!--
+        usesCleartextTraffic：镜像市场里不少国内镜像（USTC / TUNA / 阿里云）以及
+        SourceForge 的 302 直链仍然落在 `http://` 上。Android 9 (API 28) 起默认禁止
+        明文 HTTP，`https -> http` 的镜像跳转同样会被判为明文请求而失败，所以这里
+        统一放开明文，保证直链与镜像回退都真的下得动。
+    -->
     <application
         android:name=".NovaVmApp"
         android:allowBackup="false"
@@ -29,7 +35,8 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.NovaVM">
+        android:theme="@style/Theme.NovaVM"
+        android:usesCleartextTraffic="true">
 
         <activity
             android:name=".MainActivity"

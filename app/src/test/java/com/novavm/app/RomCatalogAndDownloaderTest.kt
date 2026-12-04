@@ -104,6 +104,42 @@ class RomCatalogAndDownloaderTest {
     }
 
     @Test
+    fun `catalog no longer leans on tuna and prefers live mirrors`() {
+        catalog.forEach { item ->
+            val urls = listOf(item.downloadUrl, item.mirrorUrl) + item.extraMirrors
+            urls.filter { it.isNotBlank() }.forEach { url ->
+                // 清华 TUNA 对不少出口 IP 直接 403，已整体替换为官方 CDN / 阿里云 / 中科大。
+                assertFalse(
+                    "${item.id} 仍在使用会 403 的清华镜像：$url",
+                    url.contains("tuna.tsinghua.edu.cn")
+                )
+            }
+        }
+
+        // 主链路挂掉时还得能下：带备用镜像的条目不能太少。
+        val withMirror = catalog.count { it.mirrorUrl.isNotBlank() || it.extraMirrors.isNotEmpty() }
+        assertTrue(
+            "带备用镜像的条目太少：$withMirror/${catalog.size}",
+            withMirror >= 5
+        )
+    }
+
+    @Test
+    fun `catalog extra mirrors are absolute non directory urls`() {
+        catalog.forEach { item ->
+            item.extraMirrors.forEach { url ->
+                assertTrue(
+                    "${item.id} 的备用镜像不是绝对地址：$url",
+                    url.startsWith("http://") || url.startsWith("https://")
+                )
+                assertFalse("${item.id} 的备用镜像以 / 结尾：$url", url.endsWith("/"))
+                assertTrue("${item.id} 的备用镜像与主地址重复：$url", url != item.downloadUrl)
+                assertTrue("${item.id} 的备用镜像与 mirrorUrl 重复：$url", url != item.mirrorUrl)
+            }
+        }
+    }
+
+    @Test
     fun `catalog metadata stays display friendly`() {
         catalog.forEach { item ->
             assertTrue("${item.id} 缺名称", item.name.isNotBlank())

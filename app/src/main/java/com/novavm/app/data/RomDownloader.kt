@@ -95,7 +95,8 @@ data class RomDownloadState(
  *   跨主机跳转，并能解析相对 `Location`；
  * - 拿到 2xx 后校验 `Content-Type`：一旦是 `text/html`（典型情况是源站把目录页当成
  *   文件返回），立即以 [HTML_CONTENT_ERROR] 失败该地址，从而自动回退到备用镜像；
- * - 主地址失败时自动回退到 [RomCatalogItem.mirrorUrl]（非空才生效）；
+ * - 主地址失败时按顺序回退到 [RomCatalogItem.mirrorUrl] 与
+ *   [RomCatalogItem.extraMirrors]（阿里云 → USTC → 官方 → TUNA，空白项自动跳过）；
  * - 进度写入按 [progressIntervalMs] 节流，避免高频刷新拖垮 Compose；
  * - 完成后原子重命名进 `romRepository.imagesDir`，并调用
  *   [RomRepository.registerExistingImage] 自动登记，用户无需再手动导入；
@@ -138,7 +139,15 @@ class RomDownloader(
         private const val BUFFER_SIZE = 64 * 1024
         private const val CONNECT_TIMEOUT_MS = 20_000
         private const val READ_TIMEOUT_MS = 30_000
-        private const val USER_AGENT = "NovaVM/1.0 (Android)"
+
+        /**
+         * 伪装成 curl 的 UA。
+         *
+         * SourceForge 的 `/download` 入口对浏览器 UA 返回「正在准备下载…」的 HTML 倒计时
+         * 页面，只有命令行 UA 才会立刻回 302 直链；USTC / 阿里云 / 各高校镜像站对陌生的
+         * 自定义 UA 也常见直接 403。用标准 curl UA 两边都能拿到二进制本体。
+         */
+        private const val USER_AGENT = "curl/8.7.1"
 
         private val UNITS = arrayOf("KB", "MB", "GB", "TB", "PB")
 
@@ -234,7 +243,7 @@ class RomDownloader(
                 catalogId = item.id,
                 fileName = fileName,
                 partFile = partFile,
-                candidates = candidateUrls(item.downloadUrl, item.mirrorUrl),
+                candidates = candidateUrls(item.downloadUrl, item.mirrorUrl, item.extraMirrors),
                 token = token,
                 commit = { part ->
                     val target = commitFile(part, romRepository, fileName)
@@ -335,7 +344,22 @@ class RomDownloader(
                     ensureDir(dir)
                     val target = uniqueTarget(dir, targetName)
                     moveInto(part, target)
-                    runCatching { onCompletedFile(target) }
+                    // 关键：这里绝不能用 runCatching 把异常吞掉。安装阶段的
+                    // RuntimeSetupManager.importBinary / importRuntimeArchive 一旦失败，
+                    // 必须让异常冒泡到 runTransfer 的兜底分支，状态才会真的变成
+                    // DownloadStatus.FAILED 并带上真实原因；否则界面显示「已完成」，
+                    // 用户拿到的却是一个起不来的运行时。
+                    try {
+                        onCompletedFile(target)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        throw IOException(
+                            "文件已下载，但安装失败：" +
+                                (error.message ?: error.javaClass.simpleName),
+                            error
+                        )
+                    }
                     CommitOutcome(file = target, warning = null)
                 }
             )
@@ -414,11 +438,15 @@ class RomDownloader(
         return token
     }
 
-    /** 主地址 + 备用镜像地址（去重、去空白项）。 */
-    private fun candidateUrls(primary: String, mirror: String): List<String> =
-        listOf(primary.trim(), mirror.trim())
-            .filter { it.isNotEmpty() }
-            .distinct()
+    /** 主地址 + 备用镜像 + 额外镜像（去重、去空白项，保持目录里声明的顺序）。 */
+    private fun candidateUrls(
+        primary: String,
+        mirror: String,
+        extraMirrors: List<String> = emptyList()
+    ): List<String> = (listOf(primary, mirror) + extraMirrors)
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
 
     /** 一次尝试结束后的提交结果。 */
     private data class CommitOutcome(val file: File, val warning: String?)
@@ -473,7 +501,8 @@ class RomDownloader(
                 }
             }
             if (!succeeded) {
-                throw lastError ?: IOException("没有可用的下载地址")
+                throw lastError
+                    ?: IOException("没有可用的下载地址（共尝试 ${candidates.size} 个）")
             }
 
             val outcome = commit(partFile)
@@ -525,7 +554,8 @@ class RomDownloader(
                     totalBytes = counters.totalBytes,
                     speedBytesPerSec = 0L,
                     status = DownloadStatus.FAILED,
-                    errorMessage = error.message ?: error.javaClass.simpleName,
+                    errorMessage = error.message?.takeIf { it.isNotBlank() }
+                        ?: "下载失败：${error.javaClass.simpleName}",
                     savedPath = null
                 )
             )
@@ -605,17 +635,41 @@ class RomDownloader(
 
             if (counters.totalBytes > 0L && counters.downloaded < counters.totalBytes) {
                 throw IOException(
-                    "连接提前结束：${formatBytes(counters.downloaded)} / " +
-                        formatBytes(counters.totalBytes)
+                    formatError(
+                        "连接提前中断：${formatBytes(counters.downloaded)} / " +
+                            formatBytes(counters.totalBytes),
+                        url
+                    )
                 )
             }
             if (counters.downloaded <= 0L) {
-                throw IOException("服务器返回空内容，无法作为镜像使用")
+                throw IOException(formatError("服务器返回空内容，无法作为镜像", url))
             }
         } finally {
             connection.disconnect()
         }
     }
+
+    /** 从 URL 里取主机名；解析不出来就退回原始字符串，错误文案总要有个定位锚点。 */
+    private fun hostOf(url: String): String =
+        try {
+            URI(url).host?.takeIf { it.isNotBlank() } ?: url
+        } catch (error: Exception) {
+            url
+        }
+
+    /**
+     * 统一的错误文案：`HTTP 状态码 · 主机名 · 中文原因`，缺哪段省哪段。
+     *
+     * 用户看到的是一句话，能直接判断是「域名不通」「镜像 403」「返回了 HTML 页面」
+     * 还是「传到一半断了」，也方便截图反馈。
+     */
+    private fun formatError(reason: String, url: String, statusCode: Int? = null): String =
+        listOfNotNull(
+            statusCode?.let { "HTTP $it" },
+            hostOf(url).takeIf { it.isNotBlank() },
+            reason.takeIf { it.isNotBlank() }
+        ).joinToString(" · ")
 
     /**
      * 打开 [url] 并推进到最终的 2xx 响应：手动跟随重定向、校验状态码与 `Content-Type`。
@@ -635,11 +689,11 @@ class RomDownloader(
         }
         if (code !in 200..299) {
             connection.disconnect()
-            throw IOException("服务器返回 HTTP $code，无法下载")
+            throw IOException(formatError("服务器拒绝了该请求", url, code))
         }
         if (isHtmlContentType(connection.contentType)) {
             connection.disconnect()
-            throw IOException(HTML_CONTENT_ERROR)
+            throw IOException(formatError(HTML_CONTENT_ERROR, url))
         }
         return connection to offset
     }
@@ -674,10 +728,10 @@ class RomDownloader(
             }
             connection.disconnect()
             if (location.isNullOrBlank()) {
-                throw IOException("服务器返回 HTTP $code 但未给出跳转地址")
+                throw IOException(formatError("服务器没有给出跳转地址（Location）", current, code))
             }
             if (hops >= MAX_REDIRECTS) {
-                throw IOException("重定向超过 $MAX_REDIRECTS 次，已放弃该下载地址")
+                throw IOException(formatError("重定向超过 $MAX_REDIRECTS 次，已放弃该地址", current))
             }
             current = resolveRedirect(current, location)
             hops++
@@ -691,6 +745,9 @@ class RomDownloader(
         // 重定向统一由 openConnectionFollowingRedirects 手动处理。
         connection.instanceFollowRedirects = false
         connection.requestMethod = "GET"
+        // 伪装成 curl + 接受任意内容类型：SourceForge 会直接回 302 直链（而不是倒计时
+        // HTML 页），国内镜像也不会因为 UA 陌生或缺少 Accept 直接 403。每个请求（包括
+        // 每一跳重定向后的新连接）都从这里发出，所以请求头只需在这里统一设置一次。
         connection.setRequestProperty("User-Agent", USER_AGENT)
         connection.setRequestProperty("Accept", "*/*")
         if (resumeFrom > 0L) {

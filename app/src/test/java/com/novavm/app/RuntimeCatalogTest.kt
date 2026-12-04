@@ -125,18 +125,40 @@ class RuntimeCatalogTest {
         assertTrue("主链接应是可直接导入的 .fd", firmware.downloadUrl.endsWith(".fd"))
         assertTrue("固件应给出 bz2 备用镜像", firmware.mirrorUrl.endsWith(".bz2"))
 
-        val runtime = RuntimeCatalog.itemById("vectras-qemu-arm64")
+        val runtime = RuntimeCatalog.itemById("termux-qemu-aarch64")
         assertNotNull("缺少 ARM64 运行时包条目", runtime)
         requireNotNull(runtime)
         assertEquals(RuntimeAssetKind.RUNTIME_BUNDLE, runtime.kind)
         assertTrue("运行时包需要解包", runtime.isArchive)
+        assertTrue("主链接应是可解包的 .deb", runtime.downloadUrl.endsWith(".deb"))
         listOf("qemu-system-aarch64", "qemu-system-x86_64", "qemu-img").forEach { binary ->
             assertTrue("说明里应提到 $binary", runtime.description.contains(binary))
         }
 
+        val x86 = RuntimeCatalog.itemById("termux-qemu-x86-64")
+        assertNotNull("缺少 x86_64 运行时包条目", x86)
+        requireNotNull(x86)
+        assertEquals(RuntimeAssetKind.RUNTIME_BUNDLE, x86.kind)
+        assertTrue("x86_64 包同样需要解包", x86.isArchive)
+        assertTrue("主链接应是可解包的 .deb", x86.downloadUrl.endsWith(".deb"))
+        assertTrue("说明里应提到 qemu-system-x86_64", x86.description.contains("qemu-system-x86_64"))
+
+        // 旧的死链条目（404 的 vectras zip、过期的 8.2.0 deb）必须已经从目录里移除。
+        assertNull(RuntimeCatalog.itemById("vectras-qemu-arm64"))
+        assertNull(RuntimeCatalog.itemById("termux-qemu-guide"))
+
         // 未知 id 返回 null，不抛异常。
         assertNull(RuntimeCatalog.itemById("no-such-runtime"))
         assertNull(RuntimeCatalog.itemById(""))
+    }
+
+    @Test
+    fun `catalog never points at the retired dead links`() {
+        val urls = RuntimeCatalog.items.flatMap { listOf(it.downloadUrl, it.mirrorUrl) }
+        urls.filter { it.isNotBlank() }.forEach { url ->
+            assertFalse("仍在引用已失效的 Vectras zip：$url", url.contains("vectras-qemu-arm64.zip"))
+            assertFalse("仍在引用已下架的 8.2.0 deb：$url", url.contains("8.2.0"))
+        }
     }
 
     @Test

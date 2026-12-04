@@ -513,7 +513,14 @@ data class RomCatalogItem(
     /** 期望落盘的文件名（含扩展名）；为空时由下载器从 URL 末段推断。 */
     val fileName: String = "",
     /** 前台展示标签，例如“推荐”“清华镜像”“ARM64”。 */
-    val tags: List<String> = emptyList()
+    val tags: List<String> = emptyList(),
+    /**
+     * 额外的备用直链，按「阿里云 → USTC → 官方 → TUNA」的顺序依次兜底。
+     *
+     * 与 [mirrorUrl] 的区别只是语义：`mirrorUrl` 是历史上的单镜像字段，这里可以放
+     * 任意多个。放在最后并带默认值，所以旧版目录 JSON（没有该字段）能原样解码。
+     */
+    val extraMirrors: List<String> = emptyList()
 )
 
 @Serializable

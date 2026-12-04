@@ -90,47 +90,48 @@ object RuntimeCatalog {
         RuntimePackageItem(
             id = "uefi-edk2-aarch64",
             name = "UEFI ARM64 引导固件",
-            version = "EDK2 (QEMU pc-bios)",
+            version = "EDK2 nightly (AArch64 QEMU_EFI)",
             kind = RuntimeAssetKind.UEFI_FIRMWARE,
             targetFileName = RuntimeSetupManager.UEFI_AARCH64,
             description = "AArch64 虚拟机进入引导界面所必需的 UEFI 固件（EDK2）。" +
                 "下载后由运行时安装器写入 runtime/firmware/edk2-aarch64-code.fd，" +
                 "缺少它 ARM64 虚拟机只会黑屏停住，无法加载内核。" +
-                "主链接是可直接导入的 .fd 二进制（约 2 MB）；" +
-                "备用镜像是 QEMU 官方仓库里的 bz2 压缩版，需要先解压再导入。",
+                "主链接是可直接导入的 .fd 二进制（约 2 MB，edk2-nightly 每日构建）；" +
+                "备用镜像是 QEMU 官方仓库里的同名 bz2 压缩版，需要先解压再导入。",
             downloadUrl = "https://retrage.github.io/edk2-nightly/bin/RELEASEAARCH64_QEMU_EFI.fd",
-            mirrorUrl = "https://github.com/qemu/qemu/raw/master/pc-bios/edk2-aarch64-code.fd.bz2",
+            mirrorUrl = "https://raw.githubusercontent.com/qemu/qemu/master/pc-bios/edk2-aarch64-code.fd.bz2",
             approxSizeMb = 2,
             isArchive = false
         ),
         RuntimePackageItem(
-            id = "vectras-qemu-arm64",
-            name = "Vectras/QEMU ARM64 运行时包",
-            version = "Vectras VM 3.3.x (aarch64)",
+            id = "termux-qemu-aarch64",
+            name = "Termux QEMU ARM64 组件",
+            version = "qemu-system-aarch64-headless 11.1.4",
             kind = RuntimeAssetKind.RUNTIME_BUNDLE,
-            targetFileName = "vectras-qemu-arm64.zip",
-            description = "面向 Android aarch64 设备打包的 QEMU 运行时压缩包，" +
-                "内含 qemu-system-aarch64、qemu-system-x86_64 与 qemu-img 三个 ELF 可执行文件。" +
-                "下载后交给运行时安装器解包：只会挑出白名单内的程序写入 runtime/bin/ 并补齐可执行权限，" +
-                "压缩包里的文档、图标、示例脚本一律跳过，解压总量超过 512 MiB 会立即中止。约 45 MB。",
-            downloadUrl = "https://github.com/AnBui2004/Vectras-VM-Android/releases/latest/download/vectras-qemu-arm64.zip",
-            mirrorUrl = "https://ghproxy.net/https://github.com/AnBui2004/Vectras-VM-Android/releases/latest/download/vectras-qemu-arm64.zip",
-            approxSizeMb = 45,
+            targetFileName = "qemu-system-aarch64-headless.deb",
+            description = "Termux 官方源里的 qemu-system-aarch64-headless 安装包，" +
+                "解开后 usr/bin 下就是 qemu-system-aarch64 这个 ELF 可执行文件，" +
+                "由运行时安装器按白名单挑出来写入 runtime/bin/ 并补齐可执行权限。" +
+                "同架构的 qemu-system-x86_64 请选下面那条，qemu-img 则来自同源的 qemu-utils（见文末指南），" +
+                "三个程序凑齐后 ARM64 与 x86_64 虚拟机都能启动。约 32 MB。",
+            downloadUrl = "https://mirrors.ustc.edu.cn/termux/apt/termux-main/pool/main/q/qemu-system-aarch64-headless/qemu-system-aarch64-headless_1%3a11.1.4_aarch64.deb",
+            mirrorUrl = "https://packages.termux.dev/apt/termux-main/pool/main/q/qemu-system-aarch64-headless/qemu-system-aarch64-headless_1%3a11.1.4_aarch64.deb",
+            approxSizeMb = 32,
             isArchive = true
         ),
         RuntimePackageItem(
-            id = "termux-qemu-guide",
-            name = "Termux QEMU 组件（进阶）",
-            version = "qemu-system-*-headless 8.2.0",
+            id = "termux-qemu-x86-64",
+            name = "Termux QEMU x86_64 组件",
+            version = "qemu-system-x86-64-headless 11.1.4",
             kind = RuntimeAssetKind.RUNTIME_BUNDLE,
-            targetFileName = "termux-qemu-arm64.deb",
-            description = "给愿意自己动手的进阶用户准备的来源入口。" +
-                "在 Termux 里用 pkg install 装好 QEMU 后，把 /data/data/com.termux/files/usr/bin 下的 " +
-                "qemu-system-aarch64、qemu-system-x86_64、qemu-img 直接导入本应用的运行时目录即可，全程不需要 root。" +
-                "这里的 .deb 包需要用 dpkg-deb 解开，从 usr/bin 里取同名文件再导入。约 40 MB。",
-            downloadUrl = "https://packages.termux.dev/apt/termux-main/pool/main/q/qemu-system-aarch64-headless/qemu-system-aarch64-headless_8.2.0_aarch64.deb",
-            mirrorUrl = "https://mirrors.tuna.tsinghua.edu.cn/termux/apt/termux-main/pool/main/q/qemu-system-aarch64-headless/qemu-system-aarch64-headless_8.2.0_aarch64.deb",
-            approxSizeMb = 40,
+            targetFileName = "qemu-system-x86-64-headless.deb",
+            description = "Termux 官方源里的 qemu-system-x86-64-headless 安装包，" +
+                "解开后 usr/bin 下的 qemu-system-x86_64 就是 x86_64 客户机所需的 ELF 程序，" +
+                "在 ARM64 手机上属于跨架构软件模拟，启动比 aarch64 客户机慢一些但完全可用。" +
+                "同样由安装器按白名单挑出写入 runtime/bin/。约 30 MB。",
+            downloadUrl = "https://mirrors.ustc.edu.cn/termux/apt/termux-main/pool/main/q/qemu-system-x86-64-headless/qemu-system-x86-64-headless_1%3a11.1.4_aarch64.deb",
+            mirrorUrl = "https://packages.termux.dev/apt/termux-main/pool/main/q/qemu-system-x86-64-headless/qemu-system-x86-64-headless_1%3a11.1.4_aarch64.deb",
+            approxSizeMb = 30,
             isArchive = true
         )
     )
